@@ -1,0 +1,25 @@
+diff --git a/README.md b/README.md
+index 1111111..2222222 100644
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,5 @@
+ # Agent Plan Trace
++
++Audit agent plans against diffs, commands, and closeout evidence.
++Includes examples and tests.
+diff --git a/src/agent_plan_trace/cli.py b/src/agent_plan_trace/cli.py
+new file mode 100644
+index 0000000..3333333
+--- /dev/null
++++ b/src/agent_plan_trace/cli.py
+@@ -0,0 +1,4 @@
++def main():
++    return 0
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+new file mode 100644
+index 0000000..4444444
+--- /dev/null
++++ b/tests/test_cli.py
+@@ -0,0 +1,3 @@
++def test_smoke():
++    assert True

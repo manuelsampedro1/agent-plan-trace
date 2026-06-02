@@ -1,0 +1,10 @@
+$ python3 -m unittest discover -s tests
+Ran 6 tests in 0.02s
+OK
+Process exited with code 0
+
+$ python3 -m py_compile src/agent_plan_trace/*.py tests/*.py
+Process exited with code 0
+
+$ python3 -m compileall -q src tests
+Process exited with code 0
