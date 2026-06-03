@@ -1,0 +1,38 @@
+{
+  "schema_version": "agent-proof-packet.v1",
+  "title": "Plan trace proof",
+  "verdict": "complete",
+  "changed_files": [
+    {
+      "path": "README.md",
+      "status": "modified",
+      "additions": 1,
+      "deletions": 0
+    },
+    {
+      "path": "src/agent_plan_trace/cli.py",
+      "status": "modified",
+      "additions": 1,
+      "deletions": 0
+    },
+    {
+      "path": "tests/test_cli.py",
+      "status": "modified",
+      "additions": 1,
+      "deletions": 0
+    }
+  ],
+  "checks": [
+    {
+      "name": "unit tests",
+      "status": "pass",
+      "detail": "make test"
+    }
+  ],
+  "risks": [],
+  "decisions": [],
+  "evidence_files": [],
+  "command_receipts": [],
+  "open_questions": [],
+  "missing_evidence": []
+}

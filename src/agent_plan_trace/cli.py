@@ -118,12 +118,23 @@ class Issue:
 
 
 @dataclass(frozen=True)
+class ProofPacketTrace:
+    path: str
+    status: str
+    verdict: str
+    changed_files: list[str]
+    checks: list[str]
+    issues: list[Issue]
+
+
+@dataclass(frozen=True)
 class Report:
     status: str
     score: int
     summary: dict[str, int]
     plan_items: list[PlanItem]
     changed_files: list[ChangedFile]
+    proof_packets: list[ProofPacketTrace]
     issues: list[Issue]
     evidence: dict[str, bool | int]
 
@@ -317,6 +328,20 @@ def command_success_present(commands_text: str) -> bool:
     )
 
 
+def proof_packet_success_present(proof_packets: Sequence[ProofPacketTrace]) -> bool:
+    return any(
+        packet.status == "pass"
+        and packet.verdict == "complete"
+        and any(check.startswith("pass:") for check in packet.checks)
+        for packet in proof_packets
+    )
+
+
+def proof_packet_has_check(proof_packets: Sequence[ProofPacketTrace], terms: Iterable[str]) -> bool:
+    lower = "\n".join(check for packet in proof_packets if packet.status == "pass" for check in packet.checks).lower()
+    return any(term in lower for term in terms)
+
+
 def closeout_claims_done(closeout_text: str) -> bool:
     lower = closeout_text.lower()
     return any(claim in lower for claim in DONE_CLAIMS)
@@ -331,15 +356,143 @@ def is_high_risk_path(path: str) -> bool:
     return any(marker in path for marker in HIGH_RISK_PATH_MARKERS)
 
 
+def audit_proof_packet(path: Path, diff_files: Sequence[ChangedFile]) -> ProofPacketTrace:
+    issues: list[Issue] = []
+    verdict = ""
+    changed_files: list[str] = []
+    checks: list[str] = []
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        return ProofPacketTrace(
+            path=str(path),
+            status="fail",
+            verdict="",
+            changed_files=[],
+            checks=[],
+            issues=[Issue("high", "proof_packet.unreadable", f"Proof packet could not be read: {exc}")],
+        )
+    except json.JSONDecodeError as exc:
+        return ProofPacketTrace(
+            path=str(path),
+            status="fail",
+            verdict="",
+            changed_files=[],
+            checks=[],
+            issues=[Issue("high", "proof_packet.invalid_json", f"Proof packet is not valid JSON: {exc}")],
+        )
+
+    if payload.get("schema_version") != "agent-proof-packet.v1":
+        issues.append(
+            Issue(
+                "high",
+                "proof_packet.wrong_schema",
+                "Proof packet schema_version is not agent-proof-packet.v1.",
+            )
+        )
+
+    verdict = str(payload.get("verdict", ""))
+    if verdict != "complete":
+        issues.append(
+            Issue(
+                "high",
+                "proof_packet.incomplete",
+                f"Proof packet verdict is {verdict or 'missing'}, not complete.",
+            )
+        )
+
+    raw_changed_files = payload.get("changed_files")
+    if not isinstance(raw_changed_files, list) or not raw_changed_files:
+        issues.append(
+            Issue(
+                "high",
+                "proof_packet.missing_changed_files",
+                "Proof packet has no changed-file evidence.",
+            )
+        )
+    else:
+        for item in raw_changed_files:
+            if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]:
+                changed_files.append(item["path"].strip("./"))
+            else:
+                issues.append(
+                    Issue(
+                        "high",
+                        "proof_packet.invalid_changed_file",
+                        "Proof packet contains an invalid changed_files entry.",
+                    )
+                )
+
+    raw_checks = payload.get("checks")
+    check_statuses: list[str] = []
+    if not isinstance(raw_checks, list) or not raw_checks:
+        issues.append(Issue("high", "proof_packet.missing_checks", "Proof packet has no checks."))
+    else:
+        for item in raw_checks:
+            if isinstance(item, dict):
+                name = str(item.get("name", "")).strip()
+                status = str(item.get("status", "")).strip()
+                if name and status:
+                    checks.append(f"{status}: {name}")
+                    check_statuses.append(status)
+                else:
+                    issues.append(
+                        Issue(
+                            "high",
+                            "proof_packet.invalid_check",
+                            "Proof packet contains a nameless or statusless check.",
+                        )
+                    )
+            else:
+                issues.append(Issue("high", "proof_packet.invalid_check", "Proof packet contains an invalid check."))
+
+    if check_statuses and any(status == "fail" for status in check_statuses):
+        issues.append(Issue("high", "proof_packet.failing_checks", "Proof packet includes failing checks."))
+    if not any(status == "pass" for status in check_statuses):
+        issues.append(Issue("high", "proof_packet.no_passing_checks", "Proof packet has no passing checks."))
+
+    missing_evidence = payload.get("missing_evidence")
+    if isinstance(missing_evidence, list) and missing_evidence:
+        issues.append(Issue("high", "proof_packet.missing_evidence", "Proof packet still has missing evidence."))
+    open_questions = payload.get("open_questions")
+    if isinstance(open_questions, list) and open_questions:
+        issues.append(Issue("medium", "proof_packet.open_questions", "Proof packet still has open questions."))
+
+    diff_file_set = {file.path for file in diff_files}
+    packet_file_set = set(changed_files)
+    if diff_file_set and packet_file_set and diff_file_set != packet_file_set:
+        issues.append(
+            Issue(
+                "high",
+                "proof_packet.diff_mismatch",
+                "Proof packet changed files do not match the provided diff.",
+            )
+        )
+
+    status = "fail" if any(issue.severity == "high" for issue in issues) else "pass"
+    return ProofPacketTrace(str(path), status, verdict, changed_files, checks, issues)
+
+
 def audit(
     plan_text: str,
     diff_text: str = "",
     commands_text: str = "",
     closeout_text: str = "",
+    proof_packet_paths: Sequence[Path] = (),
 ) -> Report:
     plan_items = parse_plan(plan_text)
     changed_files = parse_diff(diff_text)
+    proof_packets = [audit_proof_packet(path, changed_files) for path in proof_packet_paths]
     issues: list[Issue] = []
+    for packet in proof_packets:
+        issues.extend(
+            Issue(issue.severity, issue.code, f"{packet.path}: {issue.message}", issue.item)
+            for issue in packet.issues
+        )
+    if not changed_files and proof_packets:
+        packet_paths = sorted({path for packet in proof_packets for path in packet.changed_files})
+        changed_files = [ChangedFile(path) for path in packet_paths]
 
     completed = [item for item in plan_items if item.status == "completed"]
     pending = [item for item in plan_items if item.status in {"pending", "in_progress", "blocked"}]
@@ -370,9 +523,19 @@ def audit(
             diff_text,
             commands_text,
             closeout_text,
+            "\n".join(
+                "\n".join(
+                    [
+                        packet.verdict,
+                        " ".join(packet.changed_files),
+                        " ".join(packet.checks),
+                    ]
+                )
+                for packet in proof_packets
+            ),
         ]
     ).lower()
-    has_any_evidence = bool(diff_text.strip() or commands_text.strip() or closeout_text.strip())
+    has_any_evidence = bool(diff_text.strip() or commands_text.strip() or closeout_text.strip() or proof_packets)
     if not has_any_evidence and completed:
         issues.append(
             Issue(
@@ -389,16 +552,19 @@ def audit(
                 Issue(
                     "medium",
                     "plan.completed_without_matching_evidence",
-                    "Completed item has no obvious matching evidence in diff, commands, or closeout.",
+                    "Completed item has no obvious matching evidence in diff, commands, closeout, or proof packets.",
                     item=item.step,
                 )
             )
-        if terms & VERIFY_TERMS and not has_command_evidence(commands_text, VERIFY_TERMS):
+        if terms & VERIFY_TERMS and not (
+            has_command_evidence(commands_text, VERIFY_TERMS)
+            or proof_packet_has_check(proof_packets, VERIFY_TERMS)
+        ):
             issues.append(
                 Issue(
                     "high",
                     "verification.no_command",
-                    "Verification-shaped completed item has no command evidence.",
+                    "Verification-shaped completed item has no command or proof-packet evidence.",
                     item=item.step,
                 )
             )
@@ -413,8 +579,14 @@ def audit(
         )
 
     if closeout_claims_tests(closeout_text) and not (
-        has_command_evidence(commands_text, {"test", "tests", "pytest", "unittest", "make test"})
-        and command_success_present(commands_text)
+        (
+            has_command_evidence(commands_text, {"test", "tests", "pytest", "unittest", "make test"})
+            and command_success_present(commands_text)
+        )
+        or (
+            proof_packet_has_check(proof_packets, {"test", "tests", "pytest", "unittest", "make test"})
+            and proof_packet_success_present(proof_packets)
+        )
     ):
         issues.append(
             Issue(
@@ -447,13 +619,16 @@ def audit(
         "blocked": len([item for item in plan_items if item.status == "blocked"]),
         "unknown": len(unknown),
         "changed_files": len(changed_files),
+        "proof_packets": len(proof_packets),
         "issues": len(issues),
     }
     evidence = {
         "has_diff": bool(diff_text.strip()),
         "has_commands": bool(commands_text.strip()),
         "has_closeout": bool(closeout_text.strip()),
+        "has_proof_packets": bool(proof_packets),
         "command_success_present": command_success_present(commands_text),
+        "proof_packet_success_present": proof_packet_success_present(proof_packets),
     }
     return Report(
         status=status,
@@ -461,6 +636,7 @@ def audit(
         summary=summary,
         plan_items=plan_items,
         changed_files=changed_files,
+        proof_packets=proof_packets,
         issues=issues,
         evidence=evidence,
     )
@@ -481,6 +657,7 @@ def report_to_dict(report: Report) -> dict[str, object]:
         "summary": report.summary,
         "plan_items": [asdict(item) for item in report.plan_items],
         "changed_files": [asdict(item) for item in report.changed_files],
+        "proof_packets": [asdict(packet) for packet in report.proof_packets],
         "issues": [asdict(issue) for issue in report.issues],
         "evidence": report.evidence,
     }
@@ -501,6 +678,7 @@ def render_markdown(report: Report) -> str:
         f"- In progress: {report.summary['in_progress']}",
         f"- Blocked: {report.summary['blocked']}",
         f"- Changed files: {report.summary['changed_files']}",
+        f"- Proof packets: {report.summary['proof_packets']}",
         f"- Issues: {report.summary['issues']}",
         "",
         "## Evidence",
@@ -508,13 +686,23 @@ def render_markdown(report: Report) -> str:
         f"- Diff provided: {yes_no(bool(report.evidence['has_diff']))}",
         f"- Commands provided: {yes_no(bool(report.evidence['has_commands']))}",
         f"- Closeout provided: {yes_no(bool(report.evidence['has_closeout']))}",
+        f"- Proof packets provided: {yes_no(bool(report.evidence['has_proof_packets']))}",
         f"- Command success marker: {yes_no(bool(report.evidence['command_success_present']))}",
+        f"- Proof packet success marker: {yes_no(bool(report.evidence['proof_packet_success_present']))}",
     ]
 
     if report.changed_files:
         lines.extend(["", "## Changed Files", ""])
         for changed in report.changed_files:
             lines.append(f"- `{changed.path}` (+{changed.added}/-{changed.removed})")
+
+    if report.proof_packets:
+        lines.extend(["", "## Proof Packets", ""])
+        for packet in report.proof_packets:
+            lines.append(
+                f"- `{packet.status}` `{packet.path}`: verdict `{packet.verdict or 'missing'}`, "
+                f"{len(packet.changed_files)} files, {len(packet.checks)} checks"
+            )
 
     lines.extend(["", "## Plan Items", ""])
     if report.plan_items:
@@ -554,6 +742,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--diff", help="Unified diff file.")
     parser.add_argument("--commands", help="Command log or transcript file.")
     parser.add_argument("--closeout", help="Final answer or closeout note file.")
+    parser.add_argument(
+        "--proof-packet",
+        action="append",
+        default=[],
+        help="agent-proof-packet.v1 JSON file to trace against the plan. May be passed more than once.",
+    )
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     parser.add_argument("--write-report", help="Write the rendered report to this path.")
     parser.add_argument("--min-score", type=int, default=80, help="Minimum passing score.")
@@ -590,7 +784,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"agent-plan-trace: {exc}", file=sys.stderr)
         return 2
 
-    report = audit(plan_text, diff_text, commands_text, closeout_text)
+    report = audit(
+        plan_text,
+        diff_text,
+        commands_text,
+        closeout_text,
+        proof_packet_paths=[Path(path) for path in args.proof_packet],
+    )
     if args.format == "json":
         output = json.dumps(report_to_dict(report), indent=2, sort_keys=True) + "\n"
     else:

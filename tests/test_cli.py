@@ -2,8 +2,37 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Optional
 
 from agent_plan_trace.cli import audit, main, parse_diff, parse_plan
+
+
+def write_proof_packet(
+    path: Path,
+    *,
+    verdict: str = "complete",
+    changed_files: Optional[list[str]] = None,
+    checks: Optional[list[dict[str, str]]] = None,
+) -> None:
+    changed_files = changed_files or ["README.md", "tests/test_cli.py"]
+    checks = checks or [{"name": "unit tests", "status": "pass", "detail": "make test"}]
+    payload = {
+        "schema_version": "agent-proof-packet.v1",
+        "title": "Plan trace proof",
+        "verdict": verdict,
+        "changed_files": [
+            {"path": file_path, "status": "modified", "additions": 1, "deletions": 0}
+            for file_path in changed_files
+        ],
+        "checks": checks,
+        "risks": [],
+        "decisions": [],
+        "evidence_files": [],
+        "command_receipts": [],
+        "open_questions": [],
+        "missing_evidence": [],
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
 
 
 class ParsePlanTests(unittest.TestCase):
@@ -93,6 +122,57 @@ class AuditTests(unittest.TestCase):
         issues = [issue for issue in report.issues if issue.code == "diff.changed_file_unmentioned"]
         self.assertEqual(issues[0].severity, "medium")
 
+    def test_complete_proof_packet_supplies_structured_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            packet = Path(tmp) / "proof-packet.json"
+            write_proof_packet(packet)
+
+            report = audit(
+                "- [x] Update README\n- [x] Run tests\n",
+                "",
+                "",
+                "Completed README updates and tests passed.",
+                proof_packet_paths=[packet],
+            )
+
+        self.assertEqual(report.status, "pass")
+        self.assertEqual(report.summary["proof_packets"], 1)
+        self.assertTrue(report.evidence["proof_packet_success_present"])
+        self.assertEqual(report.proof_packets[0].status, "pass")
+
+    def test_incomplete_proof_packet_fails_trace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            packet = Path(tmp) / "proof-packet.json"
+            write_proof_packet(packet, verdict="needs-review")
+
+            report = audit(
+                "- [x] Update README\n",
+                "",
+                "",
+                "Completed README updates.",
+                proof_packet_paths=[packet],
+            )
+
+        self.assertEqual(report.status, "fail")
+        self.assertIn("proof_packet.incomplete", {issue.code for issue in report.issues})
+
+    def test_proof_packet_must_match_diff_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            packet = Path(tmp) / "proof-packet.json"
+            write_proof_packet(packet, changed_files=["README.md"])
+
+            report = audit(
+                "- [x] Update README\n",
+                "diff --git a/README.md b/README.md\n+++ b/README.md\n+new\n"
+                "diff --git a/TODO.md b/TODO.md\n+++ b/TODO.md\n+new\n",
+                "",
+                "Completed README and TODO updates.",
+                proof_packet_paths=[packet],
+            )
+
+        self.assertEqual(report.status, "fail")
+        self.assertIn("proof_packet.diff_mismatch", {issue.code for issue in report.issues})
+
 
 class CliTests(unittest.TestCase):
     def test_cli_json_output(self):
@@ -119,6 +199,36 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             payload = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "pass")
+
+    def test_cli_accepts_proof_packet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.md"
+            closeout = root / "closeout.md"
+            packet = root / "proof-packet.json"
+            report = root / "report.json"
+            plan.write_text("- [x] Update README\n- [x] Run tests\n", encoding="utf-8")
+            closeout.write_text("Completed README updates and tests passed.", encoding="utf-8")
+            write_proof_packet(packet)
+
+            code = main(
+                [
+                    str(plan),
+                    "--closeout",
+                    str(closeout),
+                    "--proof-packet",
+                    str(packet),
+                    "--format",
+                    "json",
+                    "--write-report",
+                    str(report),
+                ]
+            )
+
+            payload = json.loads(report.read_text(encoding="utf-8"))
+
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["proof_packets"][0]["status"], "pass")
 
 
 if __name__ == "__main__":

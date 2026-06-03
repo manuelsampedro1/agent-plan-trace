@@ -15,7 +15,9 @@ It is intentionally local-first and dependency-free.
 
 - Completed plan items without matching evidence in diffs, commands, or closeout.
 - Pending or in-progress items when the closeout sounds fully complete.
-- Verification, build, test, lint, smoke, or CI steps without command evidence.
+- Verification, build, test, lint, smoke, or CI steps without command or proof-packet evidence.
+- Optional `agent-proof-packet.v1` proof packets that must be complete and
+  aligned with the provided diff before they can support plan evidence.
 - Changed files that are never mentioned by the plan or closeout.
 - Closeout claims like "all tests passed" without matching command output.
 - Empty or weak plans that cannot support a reviewer-facing completion claim.
@@ -43,6 +45,19 @@ agent-plan-trace examples/agent-plan.md \
   --commands examples/commands.txt \
   --closeout examples/closeout.md
 ```
+
+Use a proof packet as structured evidence:
+
+```sh
+agent-plan-trace examples/agent-plan.md \
+  --diff examples/sample.diff \
+  --closeout examples/closeout.md \
+  --proof-packet examples/proof-packet.json
+```
+
+When both `--diff` and `--proof-packet` are provided, the proof packet's changed
+files must match the diff. Incomplete packets, missing evidence, failing checks,
+or mismatched changed files create high-severity issues.
 
 Strict gate:
 
